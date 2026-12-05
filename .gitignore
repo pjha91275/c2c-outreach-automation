@@ -1,0 +1,13 @@
+.env
+.vscode/
+pyrefly.toml
+session.json
+scratch/
+__pycache__/
+*.pyc
+*.pyo
+*.lock
+recruiters.csv
+email_sent_history.csv
+analytics_report.html
+.pytest_cache/
