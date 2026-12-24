@@ -21,6 +21,9 @@ EMAIL_SELECTORS = [
     "#username",
     "input[name='session_key']",
     "input[autocomplete='username']",
+    "input[aria-label*='Email' i]",
+    "input[placeholder*='Email' i]",
+    "form.login__form input[type='text']",
     "input[type='email']",
 ]
 
@@ -28,14 +31,30 @@ PASSWORD_SELECTORS = [
     "#password",
     "input[name='session_password']",
     "input[autocomplete='current-password']",
+    "input[aria-label*='Password' i]",
+    "input[placeholder*='Password' i]",
+    "form.login__form input[type='password']",
     "input[type='password']",
 ]
 
 SUBMIT_SELECTORS = [
-    "button[type='submit']",
+    "form:has(input[type='password']) button[data-litms-control-urn*='login-submit']",
+    "form.login__form button[type='submit']",
+    "form:has(input[type='password']) button[type='submit']",
     "button[data-litms-control-urn*='login-submit']",
-    "button:has-text('Sign in')",
+    "button.btn__primary--large[type='submit']",
+    "button[aria-label='Sign in']",
 ]
+
+SSO_EXCLUDED_BUTTON_KEYWORDS = (
+    "microsoft",
+    "google",
+    "apple",
+    "passkey",
+    "one-time",
+    "join now",
+    "forgot",
+)
 
 GLOBAL_NAV_SELECTORS = [
     "nav.global-nav",
@@ -117,22 +136,109 @@ def is_logged_in(page, context=None) -> bool:
     return False
 
 
-def _fill_first_visible(page, selectors: list[str], value: str, timeout_ms: int = 8000) -> bool:
-    """Find the first visible input matching selectors across page/frames and fill it reliably."""
+def _dismiss_cookie_banner(page) -> None:
+    """Dismiss LinkedIn cookie/consent banner if it is covering the login form."""
+    for sel in ("button[action-type='ACCEPT']", "button:has-text('Accept')"):
+        try:
+            btn = page.locator(sel).first
+            if btn.count() > 0 and btn.is_visible():
+                btn.click(timeout=1500)
+                page.wait_for_timeout(300)
+                return
+        except Exception:
+            continue
+
+
+def _is_sso_or_oauth_button(btn) -> bool:
+    """Return True if a button belongs to third-party SSO/OAuth (Microsoft, Google, Apple, etc.)."""
+    parts: list[str] = []
+    try:
+        parts.append((btn.inner_text(timeout=500) or "").strip().lower())
+    except Exception:
+        pass
+    try:
+        parts.append((btn.get_attribute("aria-label") or "").strip().lower())
+    except Exception:
+        pass
+    try:
+        parts.append((btn.get_attribute("data-litms-control-urn") or "").strip().lower())
+    except Exception:
+        pass
+    combined = " ".join(parts)
+    if any(bad in combined for bad in SSO_EXCLUDED_BUTTON_KEYWORDS):
+        return True
+    # Also reject if explicit label says "continue with ..." or "sign in with ..."
+    if "sign in with" in combined or "continue with" in combined:
+        return True
+    return False
+
+
+def _click_login_submit(page) -> bool:
+    """Click the credential form's Sign In button, explicitly skipping SSO/OAuth buttons."""
+    targets = [page] + list(getattr(page, "frames", []))
+    for target in targets:
+        for submit_sel in SUBMIT_SELECTORS:
+            try:
+                btns = target.locator(submit_sel)
+                for idx in range(min(btns.count(), 5)):
+                    btn = btns.nth(idx)
+                    if not btn.is_visible():
+                        continue
+                    if _is_sso_or_oauth_button(btn):
+                        continue
+                    btn.click(timeout=4000)
+                    return True
+            except Exception:
+                continue
+
+    # Fallback: press Enter directly on the visible password input to submit its owning form
+    for target in targets:
+        for pw_sel in PASSWORD_SELECTORS:
+            try:
+                locs = target.locator(pw_sel)
+                for idx in range(min(locs.count(), 3)):
+                    loc = locs.nth(idx)
+                    if loc.is_visible():
+                        loc.press("Enter", timeout=3000)
+                        return True
+            except Exception:
+                continue
+    return False
+
+
+def _fill_first_visible(page, selectors: list[str], value: str, timeout_ms: int = 15000) -> bool:
+    """Find a visible input matching selectors across page/frames and fill it without click interception."""
     deadline = time.monotonic() + (timeout_ms / 1000.0)
     while time.monotonic() < deadline:
         targets = [page] + list(getattr(page, "frames", []))
         for target in targets:
             for selector in selectors:
                 try:
-                    loc = target.locator(selector).first
-                    if loc.count() > 0 and loc.is_visible():
-                        loc.click(timeout=2000)
-                        loc.fill(value, timeout=3000)
+                    locs = target.locator(selector)
+                    count = min(locs.count(), 5)
+                    for idx in range(count):
+                        loc = locs.nth(idx)
+                        if not loc.is_visible():
+                            continue
+                        try:
+                            loc.fill(value, timeout=3000)
+                        except Exception:
+                            loc.fill(value, timeout=3000, force=True)
+                        # Verify value stuck; fall back to typing if framework ignored programmatic fill
+                        try:
+                            if loc.input_value(timeout=1000) == value:
+                                return True
+                        except Exception:
+                            return True
+                        loc.focus()
+                        if hasattr(loc, "press_sequentially"):
+                            loc.press_sequentially(value, delay=25)
+                        else:
+                            loc.type(value, delay=25)
                         return True
                 except Exception:
                     continue
-        page.wait_for_timeout(250)
+        page.wait_for_timeout(300)
     return False
 
 
@@ -204,32 +310,31 @@ def setup_linkedin_session(
         try:
             context = browser.new_context(no_viewport=True)
             page = context.new_page()
-            page.goto(LINKEDIN_LOGIN_URL, wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_timeout(1500)
+            page.goto(LINKEDIN_LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
+            try:
+                page.wait_for_load_state("networkidle", timeout=8000)
+            except Exception:
+                page.wait_for_timeout(1500)
+
+            _dismiss_cookie_banner(page)
 
             # Handle case where LinkedIn immediately redirects if already signed in
             if not is_logged_in(page, context=context):
                 email_filled = False
                 if has_email:
-                    email_filled = _fill_first_visible(page, EMAIL_SELECTORS, email, timeout_ms=8000)
+                    email_filled = _fill_first_visible(page, EMAIL_SELECTORS, email, timeout_ms=15000)
                     if not email_filled:
-                        print("[LinkedIn Login] Could not locate email input field; please enter email manually.")
+                        print(f"[LinkedIn Login] Could not locate email input field on {page.url}; please enter email manually.")
 
                 password_filled = False
                 if has_password:
-                    password_filled = _fill_first_visible(page, PASSWORD_SELECTORS, password, timeout_ms=6000)
+                    password_filled = _fill_first_visible(page, PASSWORD_SELECTORS, password, timeout_ms=10000)
                     if not password_filled:
-                        print("[LinkedIn Login] Could not locate password input field; please enter password manually.")
+                        print(f"[LinkedIn Login] Could not locate password input field on {page.url}; please enter password manually.")
 
                 if password_filled and (email_filled or not has_email):
-                    for submit_sel in SUBMIT_SELECTORS:
-                        try:
-                            btn = page.locator(submit_sel).first
-                            if btn.count() > 0 and btn.is_visible():
-                                btn.click(timeout=3000)
-                                break
-                        except Exception:
-                            continue
+                    if not _click_login_submit(page):
+                        print("[LinkedIn Login] Credentials filled; please click 'Sign in' manually.")
 
             print(
                 "[LinkedIn Login] Complete login / any 2FA or verification prompt in the browser window. "

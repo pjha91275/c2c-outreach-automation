@@ -324,6 +324,100 @@ class TestLinkedInLoginDetection(unittest.TestCase):
             )
         )
 
+    def test_fill_first_visible_skips_hidden_and_handles_force_fill(self) -> None:
+        class FakeInput:
+            def __init__(self, visible: bool, require_force: bool = False) -> None:
+                self._visible = visible
+                self._require_force = require_force
+                self.value = ""
+
+            def is_visible(self) -> bool:
+                return self._visible
+
+            def fill(self, val: str, timeout: int = 3000, force: bool = False) -> None:
+                if self._require_force and not force:
+                    raise RuntimeError("label intercepted pointer events")
+                self.value = val
+
+            def input_value(self, timeout: int = 1000) -> str:
+                return self.value
+
+        class FakeLocatorList:
+            def __init__(self, items: list[FakeInput]) -> None:
+                self._items = items
+
+            def count(self) -> int:
+                return len(self._items)
+
+            def nth(self, idx: int) -> FakeInput:
+                return self._items[idx]
+
+        hidden = FakeInput(visible=False)
+        visible_intercepted = FakeInput(visible=True, require_force=True)
+
+        class FakePageWithInputs:
+            frames = []
+
+            def locator(self, sel: str):
+                if sel == "#username":
+                    return FakeLocatorList([hidden, visible_intercepted])
+                return FakeLocatorList([])
+
+            def wait_for_timeout(self, _ms: int) -> None:
+                pass
+
+        ok = linkedin_login._fill_first_visible(FakePageWithInputs(), ["#username"], "user@test.com", timeout_ms=1000)
+        self.assertTrue(ok)
+        self.assertEqual(visible_intercepted.value, "user@test.com")
+        self.assertEqual(hidden.value, "")
+
+    def test_click_login_submit_skips_microsoft_sso_button(self) -> None:
+        class FakeButton:
+            def __init__(self, text: str, aria_label: str = "") -> None:
+                self._text = text
+                self._aria = aria_label
+                self.clicked = False
+
+            def is_visible(self) -> bool:
+                return True
+
+            def inner_text(self, timeout: int = 500) -> str:
+                return self._text
+
+            def get_attribute(self, name: str) -> str:
+                if name == "aria-label":
+                    return self._aria
+                return ""
+
+            def click(self, timeout: int = 4000) -> None:
+                self.clicked = True
+
+        class FakeBtnList:
+            def __init__(self, items: list[FakeButton]) -> None:
+                self._items = items
+
+            def count(self) -> int:
+                return len(self._items)
+
+            def nth(self, idx: int) -> FakeButton:
+                return self._items[idx]
+
+        ms_btn = FakeButton("Sign in with Microsoft", aria_label="Sign in with Microsoft")
+        google_btn = FakeButton("Continue with Google")
+        real_btn = FakeButton("Sign in", aria_label="Sign in")
+
+        class FakeLoginPage:
+            frames = []
+
+            def locator(self, _sel: str):
+                return FakeBtnList([ms_btn, google_btn, real_btn])
+
+        clicked = linkedin_login._click_login_submit(FakeLoginPage())
+        self.assertTrue(clicked)
+        self.assertFalse(ms_btn.clicked)
+        self.assertFalse(google_btn.clicked)
+        self.assertTrue(real_btn.clicked)
+
 
 if __name__ == "__main__":
     unittest.main()
